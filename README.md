@@ -39,6 +39,8 @@ drive-icon-setter F --remove
 
 If you pick a PNG, JPG, JPEG, or WebP file, the app creates a sibling `.ico` file (for example `Backup.png` becomes `Backup.ico` in the same folder) and uses that file for the drive icon. Large images are resized to fit Windows icon limits.
 
+The app never overwrites an existing `.ico` file. If `Backup.ico` is already there with a different picture, the new icon is saved as `Backup-1.ico` (then `Backup-2.ico`, and so on), and the app tells you which file it used.
+
 ## Build from source
 
 Requires [Rust](https://www.rust-lang.org/tools/install).
