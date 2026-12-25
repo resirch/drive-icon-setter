@@ -1,8 +1,8 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::fs::File;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText};
@@ -58,6 +58,12 @@ fn run_cli(args: Vec<String>) -> Result<(), AppError> {
                     "Converted image \"{}\" to \"{}\".",
                     source_image.display(),
                     prepared_icon.path.display()
+                );
+            }
+            if let Some(existing) = &prepared_icon.kept_existing {
+                println!(
+                    "\"{}\" already existed and was not changed.",
+                    existing.display()
                 );
             }
             println!("Icon value: \"{}\"", prepared_icon.path.display());
@@ -356,6 +362,12 @@ impl DriveIconApp {
                     source_image.display()
                 ));
             }
+            if let Some(existing) = &prepared_icon.kept_existing {
+                message.push_str(&format!(
+                    " \"{}\" already existed and was not changed.",
+                    existing.display()
+                ));
+            }
 
             Ok(message)
         })();
@@ -503,6 +515,13 @@ fn strip_surrounding_quotes(value: &str) -> &str {
 struct PreparedIcon {
     path: PathBuf,
     converted_from: Option<PathBuf>,
+    /// An icon that already had the usual name and was left alone.
+    kept_existing: Option<PathBuf>,
+}
+
+struct ConvertedIcon {
+    path: PathBuf,
+    kept_existing: Option<PathBuf>,
 }
 
 fn prepare_icon_path(path: &Path) -> Result<PreparedIcon, AppError> {
@@ -517,15 +536,17 @@ fn prepare_icon_path(path: &Path) -> Result<PreparedIcon, AppError> {
         return Ok(PreparedIcon {
             path: image_path,
             converted_from: None,
+            kept_existing: None,
         });
     }
 
     if is_convertible_image(&image_path) {
-        let icon_path = convert_image_to_ico(&image_path)?;
+        let converted = convert_image_to_ico(&image_path)?;
 
         return Ok(PreparedIcon {
-            path: icon_path,
+            path: converted.path,
             converted_from: Some(image_path),
+            kept_existing: converted.kept_existing,
         });
     }
 
@@ -547,23 +568,56 @@ fn has_extension(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn convert_image_to_ico(image_path: &Path) -> Result<PathBuf, AppError> {
+fn convert_image_to_ico(image_path: &Path) -> Result<ConvertedIcon, AppError> {
     let source_image = image::open(image_path)?;
     let icon_image = normalize_icon_image(source_image);
 
-    let mut icon_path = image_path.to_path_buf();
-    icon_path.set_extension("ico");
+    let mut icon = Cursor::new(Vec::new());
+    icon_image.write_to(&mut icon, ImageFormat::Ico)?;
 
-    let mut icon_file = File::create(&icon_path).map_err(|error| {
+    let wanted_path = image_path.with_extension("ico");
+    let icon_path = save_without_overwriting(&wanted_path, icon.get_ref()).map_err(|error| {
         AppError::Usage(format!(
-            "could not create converted icon '{}': {error}",
-            icon_path.display()
+            "could not create converted icon for '{}': {error}",
+            image_path.display()
         ))
     })?;
 
-    icon_image.write_to(&mut icon_file, ImageFormat::Ico)?;
+    Ok(ConvertedIcon {
+        kept_existing: (icon_path != wanted_path).then_some(wanted_path),
+        path: icon_path.canonicalize().unwrap_or(icon_path),
+    })
+}
 
-    Ok(icon_path.canonicalize().unwrap_or(icon_path))
+/// Saves to `path`, or to `name-1.ico`, `name-2.ico` and so on when that name is taken. A file that
+/// already holds exactly this icon is used as it is, so applying an image again adds no new files.
+fn save_without_overwriting(path: &Path, icon: &[u8]) -> io::Result<PathBuf> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut candidate = path.to_path_buf();
+    let mut number = 0;
+
+    loop {
+        match File::create_new(&candidate) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(icon) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            // Windows reports a folder with this name as access denied.
+            Err(_) if candidate.exists() => {
+                if fs::read(&candidate).is_ok_and(|existing| existing == icon) {
+                    return Ok(candidate);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+
+        number += 1;
+        candidate = path.with_file_name(format!("{stem}-{number}.ico"));
+    }
 }
 
 fn normalize_icon_image(source_image: DynamicImage) -> DynamicImage {
@@ -626,6 +680,7 @@ Examples:
 
 Notes:
   png, jpg, jpeg, and webp files are converted to sibling .ico files before the registry is updated.
+  An existing .ico file is never overwritten; the new one gets a number, such as Backup-1.ico.
   user scope writes HKCU and affects only the current account.
   machine scope writes HKLM, affects all users, and requires elevation."
     );
@@ -669,7 +724,7 @@ impl From<image::ImageError> for AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, process};
+    use std::process;
 
     #[test]
     fn parses_user_scope_set_command() {
@@ -742,5 +797,83 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    /// A new empty folder holding `drive.png`.
+    fn folder_with_png(name: &str) -> (PathBuf, PathBuf) {
+        let dir = env::temp_dir().join(format!("drive-icon-setter-{name}-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("drive.png");
+        RgbaImage::from_pixel(48, 32, Rgba([24, 128, 72, 255]))
+            .save(&png)
+            .unwrap();
+        (dir, png)
+    }
+
+    #[test]
+    fn converting_leaves_an_existing_icon_alone() {
+        let (dir, png) = folder_with_png("existing");
+        fs::write(dir.join("drive.ico"), b"the user's own icon").unwrap();
+        fs::write(dir.join("drive-1.ico"), b"another icon").unwrap();
+
+        let prepared = prepare_icon_path(&png).unwrap();
+
+        assert_eq!(
+            fs::read(dir.join("drive.ico")).unwrap(),
+            b"the user's own icon"
+        );
+        assert_eq!(fs::read(dir.join("drive-1.ico")).unwrap(), b"another icon");
+        assert_eq!(prepared.path.file_name().unwrap(), "drive-2.ico");
+        assert_eq!(
+            prepared.kept_existing.unwrap().file_name().unwrap(),
+            "drive.ico"
+        );
+        assert!(image::open(&prepared.path).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converting_again_reuses_the_same_icon() {
+        let (dir, png) = folder_with_png("again");
+
+        let first = prepare_icon_path(&png).unwrap();
+        assert_eq!(first.path.file_name().unwrap(), "drive.ico");
+        assert_eq!(prepare_icon_path(&png).unwrap(), first);
+
+        // A changed image needs a new icon, and the old one may still be used by another drive.
+        let old_icon = fs::read(&first.path).unwrap();
+        RgbaImage::from_pixel(48, 48, Rgba([200, 0, 0, 255]))
+            .save(&png)
+            .unwrap();
+        let second = prepare_icon_path(&png).unwrap();
+        assert_eq!(second.path.file_name().unwrap(), "drive-1.ico");
+        assert_eq!(prepare_icon_path(&png).unwrap(), second);
+        assert_eq!(fs::read(&first.path).unwrap(), old_icon);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_with_the_icon_name_is_skipped() {
+        let (dir, png) = folder_with_png("folder");
+        fs::create_dir(dir.join("drive.ico")).unwrap();
+
+        let prepared = prepare_icon_path(&png).unwrap();
+        assert_eq!(prepared.path.file_name().unwrap(), "drive-1.ico");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_image_leaves_no_icon_behind() {
+        let (dir, png) = folder_with_png("broken");
+        fs::write(&png, b"not an image").unwrap();
+
+        assert!(prepare_icon_path(&png).is_err());
+        assert!(!dir.join("drive.ico").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
